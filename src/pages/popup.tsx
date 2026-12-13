@@ -39,6 +39,18 @@ const getUserData = async (): Promise<Partial<UserGlobalData>> => {
       };
     });
 
+  if (!userData.leetcode_session && chrome.cookies?.get) {
+    const cookie = await new Promise<chrome.cookies.Cookie | null>((resolve) => {
+      chrome.cookies.get({ name: 'LEETCODE_SESSION', url: 'https://leetcode.com/' }, (c) =>
+        resolve(c ?? null),
+      );
+    });
+    if (cookie?.value) {
+      userData.leetcode_session = cookie.value;
+      chrome.storage.sync.set({ leetcode_session: cookie.value });
+    }
+  }
+
   return userData;
 };
 

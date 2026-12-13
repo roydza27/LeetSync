@@ -1,4 +1,4 @@
-//this script should only run in leetcode/problems/*.com pages  (i.e. the problem page)
+//this script should only run in leetcode/problems/* pages (i.e. the problem page)
 
 import { LeetCodeHandler, GithubHandler } from '../handlers';
 
@@ -6,31 +6,47 @@ const leetcode = new LeetCodeHandler();
 const github = new GithubHandler();
 
 const sleep = async (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-chrome.runtime.onMessage.addListener(async function (request, _s, _sendResponse) {
+
+const isRecentSubmission = (timestampSeconds: number): boolean => {
+  const ageSeconds = Date.now() / 1000 - timestampSeconds;
+  return ageSeconds <= 120;
+};
+
+chrome.runtime.onMessage.addListener(function (request, _s, sendResponse) {
   if (request && request.type === 'get-submission') {
     const questionSlug = request?.data?.questionSlug;
+    sendResponse({ status: 'received', questionSlug });
 
     if (!questionSlug) return;
 
-    let retries = 0;
-    let submission = await leetcode.getSubmission(questionSlug);
-    while (!submission && retries < 3) {
-      retries++;
-      await sleep(retries * 1000);
-      submission = await leetcode.getSubmission(questionSlug);
-    }
-    if (!submission) return;
-    //validate submission's timestamp, if its was submitted more than 1 minute ago, then its an old submission and we should ignore it
-    const now = new Date();
-    const submissionDate = new Date(submission.timestamp * 1000);
-    const diff = now.getTime() - submissionDate.getTime();
-    const diffInMinutes = Math.floor(diff / 1000 / 60);
+    (async () => {
+      let submission = await leetcode.getSubmission(questionSlug);
+      let retries = 0;
 
-    if (diffInMinutes > 1) return;
+      // Retry if LeetCode is still judging or only an older accepted submission is returned so far
+      while ((!submission || !isRecentSubmission(submission.timestamp)) && retries < 5) {
+        retries++;
+        await sleep(retries * 1000);
+        submission = await leetcode.getSubmission(questionSlug);
+      }
 
-    const isPushed = await github.submit(submission);
-    if (isPushed) {
-      chrome.runtime.sendMessage({ type: 'set-fire-icon' });
-    }
+      if (!submission) {
+        console.log('[LeetSync] No accepted submission found for', questionSlug);
+        return;
+      }
+
+      if (!isRecentSubmission(submission.timestamp)) {
+        console.log('[LeetSync] Latest accepted submission is older than 2 minutes, skipping.');
+        return;
+      }
+
+      const isPushed = await github.submit(submission);
+      if (isPushed) {
+        console.log('[LeetSync] Synced submission to GitHub:', questionSlug);
+        chrome.runtime.sendMessage({ type: 'set-fire-icon' });
+      } else {
+        console.log('[LeetSync] Failed to push submission to GitHub:', questionSlug);
+      }
+    })();
   }
 });

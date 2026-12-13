@@ -1,6 +1,36 @@
-import { GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_REDIRECT_URI } from '../constants';
 import { QuestionDifficulty } from '../types/Question';
 import { Submission } from '../types/Submission';
+
+export interface ParsedRepoInput {
+  owner: string;
+  repo: string;
+}
+
+/** Parse a GitHub repository URL or `owner/repo` string into owner and repo name. */
+export function parseGithubRepoInput(input: string): ParsedRepoInput | null {
+  const trimmed = input.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  if (!trimmed) return null;
+
+  let path = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      if (url.hostname.toLowerCase() !== 'github.com') return null;
+      path = url.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+    } catch {
+      return null;
+    }
+  }
+
+  const parts = path.split('/').filter(Boolean);
+  if (parts.length !== 2) return null;
+
+  const [owner, repo] = parts;
+  if (!/^[a-zA-Z0-9_.-]+$/.test(owner) || !/^[a-zA-Z0-9_.-]+$/.test(repo)) {
+    return null;
+  }
+  return { owner, repo };
+}
 
 type DistributionType = {
   percentile: string;
@@ -51,20 +81,17 @@ interface GithubUser {
 }
 export default class GithubHandler {
   base_url: string = 'https://api.github.com';
-  private client_secret: string | null = GITHUB_CLIENT_SECRET ?? '';
-  private client_id: string | null = GITHUB_CLIENT_ID ?? '';
-  private redirect_uri: string | null = GITHUB_REDIRECT_URI ?? '';
   private accessToken: string;
   private username: string;
+  private repoOwner: string;
   private repo: string;
   private github_leetsync_subdirectory: string;
 
   constructor() {
-    //inject QuestionHandler dependency
     //fetch github_access_token, github_username, github_leetsync_repo from storage
-    //if any of them is not present, throw an error
     this.accessToken = '';
     this.username = '';
+    this.repoOwner = '';
     this.repo = '';
     this.github_leetsync_subdirectory = '';
 
@@ -72,6 +99,7 @@ export default class GithubHandler {
       [
         'github_leetsync_token',
         'github_username',
+        'github_leetsync_owner',
         'github_leetsync_repo',
         'github_leetsync_subdirectory',
       ],
@@ -83,108 +111,156 @@ export default class GithubHandler {
         ) {
           console.log('❌ GithubHandler: Missing Github Credentials');
         }
-        this.accessToken = result['github_leetsync_token'];
-        this.username = result['github_username'];
-        this.repo = result['github_leetsync_repo'];
-        this.github_leetsync_subdirectory = result['github_leetsync_subdirectory'];
+        this.accessToken = result['github_leetsync_token'] || '';
+        this.username = result['github_username'] || '';
+        this.repoOwner = result['github_leetsync_owner'] || result['github_username'] || '';
+        this.repo = result['github_leetsync_repo'] || '';
+        this.github_leetsync_subdirectory = result['github_leetsync_subdirectory'] || '';
       },
     );
   }
+
+  private getAuthHeaders(token: string) {
+    return {
+      'Content-Type': 'application/json',
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+  }
+
+  private async ensureCredentials(): Promise<boolean> {
+    const result = await new Promise<Record<string, any>>((resolve) => {
+      chrome.storage.sync.get(
+        [
+          'github_leetsync_token',
+          'github_username',
+          'github_leetsync_owner',
+          'github_leetsync_repo',
+          'github_leetsync_subdirectory',
+        ],
+        (data) => resolve(data || {}),
+      );
+    });
+    this.accessToken = result['github_leetsync_token'] || '';
+    this.username = result['github_username'] || '';
+    this.repoOwner = result['github_leetsync_owner'] || result['github_username'] || '';
+    this.repo = result['github_leetsync_repo'] || '';
+    this.github_leetsync_subdirectory = result['github_leetsync_subdirectory'] || '';
+
+    return Boolean(this.accessToken && this.repoOwner && this.repo);
+  }
+
   async loadTokenFromStorage(): Promise<string> {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
       chrome.storage.sync.get(['github_leetsync_token'], (result) => {
         const token = result['github_leetsync_token'];
         if (!token) {
           console.log('No access token found.');
           chrome.storage.sync.clear();
           resolve('');
+          return;
         }
         resolve(token);
       });
     });
   }
-  async authorize(code: string): Promise<string | null> {
-    const access_token = await this.fetchAccessToken(code);
-    const user = await this.fetchGithubUser(access_token);
-    if (!access_token || !user) return null;
-    this.accessToken = access_token;
-    this.username = user.login;
-    return access_token;
+
+  /** Validate a GitHub Personal Access Token directly against api.github.com and store it locally. */
+  async authorizeWithToken(
+    token: string,
+  ): Promise<{ ok: boolean; user?: GithubUser; error?: string }> {
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      return { ok: false, error: 'Personal Access Token is required' };
+    }
+
+    try {
+      const response = await fetch(`${this.base_url}/user`, {
+        method: 'GET',
+        headers: this.getAuthHeaders(trimmedToken),
+      });
+      const data = await response.json();
+
+      if (!response.ok || !data?.login) {
+        if (response.status === 401) {
+          return { ok: false, error: 'Invalid or expired Personal Access Token' };
+        }
+        return { ok: false, error: data?.message || 'Unable to verify token with GitHub' };
+      }
+
+      await new Promise<void>((resolve) => {
+        chrome.storage.sync.set(
+          {
+            github_leetsync_token: trimmedToken,
+            github_username: data.login,
+          },
+          () => resolve(),
+        );
+      });
+
+      this.accessToken = trimmedToken;
+      this.username = data.login;
+      return { ok: true, user: data };
+    } catch {
+      return { ok: false, error: 'Network error while contacting GitHub API' };
+    }
   }
+
   async fetchGithubUser(token: string): Promise<GithubUser | null> {
-    //validate the token
-    const response = await fetch(`${this.base_url}/user`, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `token ${token}`,
-      },
-    }).then((response) => response.json());
+    const result = await this.authorizeWithToken(token);
+    return result.ok && result.user ? result.user : null;
+  }
 
-    if (!response || response.message === 'Bad credentials') {
-      console.error('No access token found.');
-      chrome.storage.sync.clear();
-      return null;
+  /** Verify repository exists and the stored token has push (Contents read/write) access. */
+  async verifyRepoAccess(
+    repoInput: string,
+  ): Promise<{ ok: boolean; owner?: string; repo?: string; error?: string }> {
+    const parsed = parseGithubRepoInput(repoInput);
+    if (!parsed) {
+      return { ok: false, error: 'Enter a valid GitHub repository URL or owner/repo' };
     }
 
-    //set access token in chrome storage
-    chrome.storage.sync.set({
-      github_leetsync_token: token,
-      github_username: response.login,
-    });
-    return response;
-  }
-  async fetchAccessToken(code: string) {
     const token = await this.loadTokenFromStorage();
-
-    if (token) return token;
-
-    const tokenUrl = 'https://github.com/login/oauth/access_token';
-    const body = {
-      code,
-      client_id: this.client_id,
-      redirect_uri: this.redirect_uri,
-      client_secret: this.client_secret,
-    };
-    const response = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(body),
-    }).then((response) => response.json());
-
-    if (!response || response.message === 'Bad credentials') {
-      console.log('No access token found.');
-      chrome.storage.sync.clear();
-      return;
+    if (!token) {
+      return { ok: false, error: 'GitHub token is missing. Please reconnect your token.' };
     }
 
-    chrome.storage.sync.set({ github_leetsync_token: response.access_token }, () => {
-      console.log('Saved github access token.');
-    });
-    return response.access_token;
+    try {
+      const response = await fetch(`${this.base_url}/repos/${parsed.owner}/${parsed.repo}`, {
+        method: 'GET',
+        headers: this.getAuthHeaders(token),
+      });
+      const result = await response.json();
+
+      if (response.status === 404) {
+        return {
+          ok: false,
+          error: 'Repository not found, or your token does not have access to it.',
+        };
+      }
+      if (response.status === 401) {
+        return { ok: false, error: 'GitHub token is invalid or expired.' };
+      }
+      if (!response.ok) {
+        return { ok: false, error: result?.message || 'Could not access repository.' };
+      }
+      if (result?.permissions && result.permissions.push === false) {
+        return {
+          ok: false,
+          error: 'Token has read-only access. Grant "Contents: Read and write" for this repo.',
+        };
+      }
+
+      return { ok: true, owner: parsed.owner, repo: parsed.repo };
+    } catch {
+      return { ok: false, error: 'Network error while checking repository access' };
+    }
   }
+
   async checkIfRepoExists(repo_name: string): Promise<boolean> {
-    const trimmedRepoName = repo_name.replace('.git', '').trim();
-    if (!trimmedRepoName) return false;
-    //check if repo exists in github user's account
-    const result = await fetch(`${this.base_url}/repos/${trimmedRepoName}`, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `token ${await this.loadTokenFromStorage()}`,
-      },
-    })
-      .then((x) => x.json())
-      .catch((e) => console.error(e));
-    if (result.message === 'Not Found' || result.message === 'Bad credentials') {
-      return false;
-    }
-    return true;
+    const result = await this.verifyRepoAccess(repo_name);
+    return result.ok;
   }
   public getProblemExtension(lang: string) {
     return languagesToExtensions[lang];
@@ -192,44 +268,54 @@ export default class GithubHandler {
 
   /* Submissions Methods */
   async fileExists(path: string, fileName: string): Promise<string | null> {
-    //check if the file exists in the path using the github API
-    const url = `https://api.github.com/repos/${this.username}/${this.repo}/contents/${path}/${fileName}`;
+    const owner = this.repoOwner || this.username;
+    const url = `${this.base_url}/repos/${owner}/${this.repo}/contents/${path}/${fileName}`;
 
-    const uploadedFile = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${this.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-    })
-      .then((x) => x.json())
-      .catch((err) => console.log(err));
-
-    if (uploadedFile.message === 'Not Found') {
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: this.getAuthHeaders(this.accessToken),
+      });
+      if (!response.ok) return null;
+      const uploadedFile = await response.json();
+      return uploadedFile?.sha ?? null;
+    } catch (err) {
+      console.log(err);
       return null;
     }
-    return uploadedFile.sha;
   }
-  async upload(path: string, fileName: string, content: string, commitMessage: string) {
+  async upload(
+    path: string,
+    fileName: string,
+    content: string,
+    commitMessage: string,
+  ): Promise<boolean> {
+    const owner = this.repoOwner || this.username;
     const sha = await this.fileExists(path, fileName);
     //create a new file with the content
-    const url = `https://api.github.com/repos/${this.username}/${this.repo}/contents/${path}/${fileName}`;
-    const data = {
+    const url = `${this.base_url}/repos/${owner}/${this.repo}/contents/${path}/${fileName}`;
+    const data: { message: string; content: string; sha?: string } = {
       message: commitMessage,
       content: btoa(unescape(encodeURIComponent(content))),
-      sha, //if the file already exists, we need to pass the sha of the file otherwise it will be null
+      ...(sha ? { sha } : {}),
     };
 
-    await fetch(url, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${this.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(data),
-    })
-      .then((x) => x.json())
-      .catch((err) => console.log(err));
+    try {
+      const response = await fetch(url, {
+        method: 'PUT',
+        headers: this.getAuthHeaders(this.accessToken),
+        body: JSON.stringify(data),
+      });
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        console.error('❌ GithubHandler upload failed:', response.status, errBody?.message);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.log(err);
+      return false;
+    }
   }
   getDifficultyColor(difficulty: QuestionDifficulty) {
     switch (difficulty) {
@@ -253,7 +339,7 @@ export default class GithubHandler {
     problemSlug: string,
     questionTitle: string,
     difficulty: QuestionDifficulty,
-  ) {
+  ): Promise<boolean> {
     //check if that file already exists
     //if it does, Update the file with the new content
     //if it doesn't, create a new file with the content
@@ -261,15 +347,20 @@ export default class GithubHandler {
       difficulty,
     )}<hr>${content}`;
 
-    await this.upload(path, 'README.md', mdContent, message);
+    return this.upload(path, 'README.md', mdContent, message);
   }
-  async createNotesFile(path: string, notes: string, message: string, questionTitle: string) {
+  async createNotesFile(
+    path: string,
+    notes: string,
+    message: string,
+    questionTitle: string,
+  ): Promise<boolean> {
     //check if that file already exists
     //if it does, Update the file with the new content
     //if it doesn't, create a new file with the content
     const mdContent = `<h2>${questionTitle} Notes</h2><hr>${notes}`;
 
-    await this.upload(path, 'Notes.md', mdContent, message);
+    return this.upload(path, 'Notes.md', mdContent, message);
   }
   async createSolutionFile(
     path: string,
@@ -284,20 +375,21 @@ export default class GithubHandler {
       runtimeDisplay: string;
       runtimePercentile: number;
     },
-  ) {
+  ): Promise<boolean> {
     //check if that file already exists
     //if it does, Update the file with the new content
     //if it doesn't, create a new file with the content
     const msg = `Time: ${stats.runtimeDisplay} (${stats.runtimePercentile.toFixed(2)}%) | Memory: ${
       stats.memoryDisplay
     } (${stats.memoryPercentile.toFixed(2)}%) - LeetSync`;
-    await this.upload(path, `${problemName}${lang}`, code, msg);
+    return this.upload(path, `${problemName}${lang}`, code, msg);
   }
 
   async submit(
     submission: Submission, //todo: define the submission type
   ): Promise<boolean> {
-    if (!this.accessToken || !this.username || !this.repo) return false;
+    const hasCredentials = await this.ensureCredentials();
+    if (!hasCredentials) return false;
     const {
       code,
       memory,
@@ -306,7 +398,6 @@ export default class GithubHandler {
       runtime,
       runtimePercentile,
       runtimeDisplay,
-      runtimeDistribution,
       lang,
       statusCode,
       question,
@@ -333,7 +424,7 @@ export default class GithubHandler {
       console.log('❌ Language not supported');
       return false;
     }
-    await this.createReadmeFile(
+    const readmeUploaded = await this.createReadmeFile(
       basePath,
       content,
       `Added README.md file for ${title}`,
@@ -341,18 +432,33 @@ export default class GithubHandler {
       title,
       difficulty,
     );
+    if (!readmeUploaded) return false;
+
     if (notes && notes?.length) {
-      await this.createNotesFile(basePath, notes, `Added Notes.md file for ${title}`, titleSlug);
+      const notesUploaded = await this.createNotesFile(
+        basePath,
+        notes,
+        `Added Notes.md file for ${title}`,
+        titleSlug,
+      );
+      if (!notesUploaded) return false;
     }
 
-    await this.createSolutionFile(basePath, code, question.titleSlug, langExtension, {
-      memory,
-      memoryDisplay,
-      memoryPercentile,
-      runtime,
-      runtimeDisplay,
-      runtimePercentile,
-    });
+    const solutionUploaded = await this.createSolutionFile(
+      basePath,
+      code,
+      question.titleSlug,
+      langExtension,
+      {
+        memory,
+        memoryDisplay,
+        memoryPercentile,
+        runtime,
+        runtimeDisplay,
+        runtimePercentile,
+      },
+    );
+    if (!solutionUploaded) return false;
 
     const todayTimestamp = Date.now();
 

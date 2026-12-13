@@ -42,10 +42,12 @@ interface SettingsMenuProps {}
 const SettingsMenu: React.FC<SettingsMenuProps> = () => {
   const [subdirectory, setSubdirectoryValue] = useState<string | null>(null);
 
-  const [isOpen, setOpen] = useState<'unlink' | 'clear' | 'subdirectory' | null>(null);
+  const [isOpen, setOpen] = useState<'unlink' | 'clear' | 'subdirectory' | 'token' | null>(null);
   const [githubUsername, setGithubUsername] = React.useState('');
+  const [githubOwner, setGithubOwner] = React.useState('');
   const [githubRepo, setGithubRepo] = React.useState('');
   const [newRepoURL, setNewRepoURL] = useState('');
+  const [newToken, setNewToken] = useState('');
   const [accessToken, setAccessToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -53,9 +55,11 @@ const SettingsMenu: React.FC<SettingsMenuProps> = () => {
   const unlinkRepo = async () => {
     chrome.storage.sync.set(
       {
+        github_leetsync_owner: null,
         github_leetsync_repo: null,
       },
       () => {
+        setGithubOwner('');
         setGithubRepo('');
         //refresh the page
         window.location.reload();
@@ -63,27 +67,44 @@ const SettingsMenu: React.FC<SettingsMenuProps> = () => {
     );
   };
   const handleLinkRepo = async () => {
+    setError('');
     if (!newRepoURL) return setError('Repository URL is required');
     if (!accessToken) return setError('Access token is required');
 
-    const repoName = newRepoURL.split('/').pop();
-    const username = newRepoURL.split('/').slice(-2)[0];
-    if (!repoName || !username) {
-      return setError('Invalid repository URL');
+    setLoading(true);
+    const github = new GithubHandler();
+    const result = await github.verifyRepoAccess(newRepoURL);
+    setLoading(false);
+
+    if (!result.ok || !result.repo || !result.owner) {
+      return setError(result.error || 'Repository not found');
     }
+    chrome.storage.sync.set(
+      { github_leetsync_owner: result.owner, github_leetsync_repo: result.repo },
+      () => {
+        console.log('Repository Linked Successfully');
+        setGithubOwner(result.owner!);
+        setGithubRepo(result.repo!);
+        setOpen(null);
+      },
+    );
+  };
+  const handleUpdateToken = async () => {
+    setError('');
+    if (!newToken.trim()) return setError('Personal Access Token is required');
 
     setLoading(true);
     const github = new GithubHandler();
-    const isFound = await github.checkIfRepoExists(`${username}/${repoName}`);
+    const result = await github.authorizeWithToken(newToken);
     setLoading(false);
-    if (!isFound) {
-      return setError('Repository not found');
+
+    if (!result.ok || !result.user) {
+      return setError(result.error || 'Invalid Personal Access Token');
     }
-    chrome.storage.sync.set({ github_leetsync_repo: repoName }, () => {
-      console.log('Repository Linked Successfully');
-      setGithubRepo(repoName);
-      setOpen(null);
-    });
+    setAccessToken(newToken.trim());
+    setGithubUsername(result.user.login);
+    setNewToken('');
+    setOpen(null);
   };
   const resetAll = () => {
     chrome.storage.sync.clear(() => {
@@ -120,6 +141,7 @@ const SettingsMenu: React.FC<SettingsMenuProps> = () => {
     chrome.storage.sync.get(
       [
         'github_username',
+        'github_leetsync_owner',
         'github_leetsync_repo',
         'github_leetsync_token',
         'github_leetsync_subdirectory',
@@ -127,11 +149,13 @@ const SettingsMenu: React.FC<SettingsMenuProps> = () => {
       (result) => {
         const {
           github_username,
+          github_leetsync_owner,
           github_leetsync_repo,
           github_leetsync_token,
           github_leetsync_subdirectory,
         } = result;
         setGithubUsername(github_username);
+        setGithubOwner(github_leetsync_owner || github_username);
         setGithubRepo(github_leetsync_repo);
         setAccessToken(github_leetsync_token);
         setSubdirectoryValue(github_leetsync_subdirectory);
@@ -266,7 +290,9 @@ const SettingsMenu: React.FC<SettingsMenuProps> = () => {
                     <FormHelperText fontSize={'xs'}>
                       You next submissions will be uploaded at{' '}
                       <Code fontSize="xs">
-                        {`3ba2ii/leetcode-problem-solving/${(subdirectory && trimSubdirectory(subdirectory)) || ''}`}
+                        {`${githubOwner || githubUsername}/${githubRepo}/${
+                          (subdirectory && trimSubdirectory(subdirectory)) || ''
+                        }`}
                       </Code>
                     </FormHelperText>
                   ) : (
@@ -274,6 +300,72 @@ const SettingsMenu: React.FC<SettingsMenuProps> = () => {
                   )}
                 </FormControl>
               </PopoverBody>
+            </PopoverContent>
+          </Popover>
+
+          <Popover
+            isOpen={isOpen === 'token'}
+            onClose={() => {
+              setError('');
+              setOpen(null);
+            }}
+            placement="bottom-start"
+            closeOnBlur={false}
+          >
+            <PopoverTrigger>
+              <MenuItem
+                h="100%"
+                icon={<BiUnlink fontSize={'1.2rem'} />}
+                minH="40px"
+                onClick={() => {
+                  setError('');
+                  setOpen('token');
+                }}
+                closeOnSelect={false}
+              >
+                Update GitHub PAT
+              </MenuItem>
+            </PopoverTrigger>
+            <PopoverContent zIndex={1000000}>
+              <PopoverHeader fontWeight="semibold">Update Personal Access Token</PopoverHeader>
+              <PopoverArrow />
+              <PopoverCloseButton />
+              <PopoverBody>
+                <FormControl isInvalid={!!error}>
+                  <Input
+                    type="password"
+                    placeholder="github_pat_..."
+                    value={newToken}
+                    onChange={(e) => {
+                      setNewToken(e.target.value);
+                      if (error) setError('');
+                    }}
+                    size="sm"
+                  />
+                  {!error ? (
+                    <FormHelperText fontSize={'xs'}>
+                      Paste a new Fine-Grained PAT to rotate your token.
+                    </FormHelperText>
+                  ) : (
+                    <FormErrorMessage fontSize={'xs'}>{error}</FormErrorMessage>
+                  )}
+                </FormControl>
+              </PopoverBody>
+              <PopoverFooter display="flex" justifyContent="flex-end">
+                <ButtonGroup size="sm">
+                  <Button variant="outline" isLoading={loading} onClick={() => setOpen(null)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    colorScheme="green"
+                    onClick={handleUpdateToken}
+                    isLoading={loading}
+                    isDisabled={loading || !newToken.trim()}
+                  >
+                    Save
+                  </Button>
+                </ButtonGroup>
+              </PopoverFooter>
             </PopoverContent>
           </Popover>
 

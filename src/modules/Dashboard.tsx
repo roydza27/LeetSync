@@ -28,15 +28,18 @@ import flameGif from '../assets/flame.gif';
 interface DashboardProps {}
 
 const LinkedGithubComponents = () => {
-  const [githubUsername, setGithubUsername] = React.useState('');
+  const [githubOwner, setGithubOwner] = React.useState('');
   const [githubRepo, setGithubRepo] = React.useState('');
 
   useEffect(() => {
-    chrome.storage.sync.get(['github_username', 'github_leetsync_repo'], (result) => {
-      const { github_username, github_leetsync_repo } = result;
-      setGithubUsername(github_username);
-      setGithubRepo(github_leetsync_repo);
-    });
+    chrome.storage.sync.get(
+      ['github_username', 'github_leetsync_owner', 'github_leetsync_repo'],
+      (result) => {
+        const { github_username, github_leetsync_owner, github_leetsync_repo } = result;
+        setGithubOwner(github_leetsync_owner || github_username);
+        setGithubRepo(github_leetsync_repo);
+      },
+    );
   }, []);
 
   return (
@@ -44,12 +47,12 @@ const LinkedGithubComponents = () => {
       <Text fontSize={'xs'}>
         Linked with{' '}
         <Link
-          href={`https://github.com/${githubUsername}/${githubRepo}`}
+          href={`https://github.com/${githubOwner}/${githubRepo}`}
           target="_blank"
           fontWeight={'semibold'}
           fontFamily={'Mono, monospace, sans-serif'}
         >
-          {githubUsername}/{githubRepo}
+          {githubOwner}/{githubRepo}
         </Link>
         , Unlink by clicking{' '}
         <IconButton
@@ -77,21 +80,27 @@ const Dashboard: React.FC<DashboardProps> = ({}) => {
     [date: string]: number;
   }>();
   const [githubUsername, setGithubUsername] = React.useState('');
+  const [githubOwner, setGithubOwner] = React.useState('');
   const [githubRepo, setGithubRepo] = React.useState('');
 
   const solvedProblemsToday = problemsPerDay?.[new Date().toLocaleDateString()] || 0;
 
   React.useEffect(() => {
     chrome.storage.sync.get(
-      ['problemsSolved', 'github_username', 'github_leetsync_repo'],
+      ['problemsSolved', 'github_username', 'github_leetsync_owner', 'github_leetsync_repo'],
       (result) => {
-        const { problemsSolved, github_username, github_leetsync_repo } = result;
+        const { problemsSolved, github_username, github_leetsync_owner, github_leetsync_repo } =
+          result;
         setGithubUsername(github_username);
+        setGithubOwner(github_leetsync_owner || github_username);
         setGithubRepo(github_leetsync_repo);
         if (!problemsSolved) return;
         let [easy, medium, hard] = [0, 0, 0];
-        const problemSolvedValues = Object.values(problemsSolved);
-        problemSolvedValues.forEach((problem: any) => {
+        const problemSolvedValues = Object.values(problemsSolved || {}) as {
+          question: { difficulty: string };
+          timestamp: number;
+        }[];
+        problemSolvedValues.forEach((problem) => {
           if (problem.question.difficulty === 'Easy') {
             easy++;
           } else if (problem.question.difficulty === 'Medium') {
@@ -160,7 +169,10 @@ const Dashboard: React.FC<DashboardProps> = ({}) => {
                   icon={<BiLink />}
                   size="lg"
                   onClick={() => {
-                    window.open(`https://github.com/${githubUsername}/${githubRepo}`, '_blank');
+                    window.open(
+                      `https://github.com/${githubOwner || githubUsername}/${githubRepo}`,
+                      '_blank',
+                    );
                   }}
                 />
               </Tooltip>

@@ -1,4 +1,5 @@
 import {
+  Box,
   Button,
   FormControl,
   FormErrorMessage,
@@ -6,6 +7,8 @@ import {
   Heading,
   Input,
   InputGroup,
+  InputRightElement,
+  Link,
   Text,
   VStack,
 } from '@chakra-ui/react';
@@ -14,28 +17,40 @@ import { BsGithub } from 'react-icons/bs';
 import { SiLeetcode } from 'react-icons/si';
 import { useNavigate } from 'react-router-dom';
 import Logo from '../components/Logo';
-import { GITHUB_REDIRECT_URI, GITHUB_CLIENT_ID } from '../constants';
 import { GithubHandler } from '../handlers';
 import { Footer } from './Footer';
 
 const AuthorizeWithGithub = ({ nextStep }: { nextStep: Function }) => {
   const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [tokenInput, setTokenInput] = useState<string>('');
+  const [showToken, setShowToken] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleClicked = () => {
-    const authUrl = `https://github.com/login/oauth/authorize?client_id=${GITHUB_CLIENT_ID}&redirect_uri=${GITHUB_REDIRECT_URI}&scope=repo`;
+  const handleConnectToken = async () => {
+    setError(null);
+    if (!tokenInput.trim()) {
+      setError('Personal Access Token is required');
+      return;
+    }
 
-    chrome.tabs.create({ url: authUrl, active: true }, function (x) {
-      chrome.tabs.getCurrent(function (tab) {
-        if (!tab?.id) return;
-        chrome.tabs.remove(tab?.id, function () {});
-      });
-    });
+    setLoading(true);
+    const github = new GithubHandler();
+    const result = await github.authorizeWithToken(tokenInput);
+    setLoading(false);
+
+    if (!result.ok) {
+      setError(result.error || 'Failed to verify GitHub token');
+      return;
+    }
+    setAccessToken(tokenInput.trim());
   };
+
   useEffect(() => {
     if (accessToken && accessToken.length > 0) {
       nextStep();
     }
-  }, [accessToken]);
+  }, [accessToken, nextStep]);
 
   useEffect(() => {
     chrome.storage.sync.get(['github_leetsync_token'], (result) => {
@@ -46,28 +61,90 @@ const AuthorizeWithGithub = ({ nextStep }: { nextStep: Function }) => {
   }, []);
 
   return (
-    <VStack w="100%">
-      <VStack pb={4}>
-        <Heading size="md">Authorize with GitHub</Heading>
+    <VStack w="100%" spacing={3}>
+      <VStack pb={1}>
+        <Heading size="md">Connect GitHub (PAT)</Heading>
         <Text color="GrayText" fontSize={'sm'} w="95%" textAlign={'center'}>
-          Before we can push code to your selected repository, we need access to your GitHub
-          account. <br />
+          Your token stays locally in Brave and talks directly to GitHub—no third-party OAuth
+          access.
         </Text>
       </VStack>
+
+      <Box
+        w="100%"
+        p={3}
+        bg="gray.50"
+        border="1px solid"
+        borderColor="gray.200"
+        borderRadius="md"
+        fontSize="xs"
+        color="gray.700"
+      >
+        <Text fontWeight="semibold" mb={1}>
+          Create a least-privilege Fine-Grained Token:
+        </Text>
+        <Text>
+          1. Open{' '}
+          <Link
+            href="https://github.com/settings/personal-access-tokens/new"
+            isExternal
+            color="blue.600"
+            fontWeight="semibold"
+          >
+            GitHub Token Settings
+          </Link>
+        </Text>
+        <Text>2. Repository access → Only select repositories → pick your LeetCode repo</Text>
+        <Text>3. Repository permissions → Contents → Read and write</Text>
+      </Box>
+
+      <FormControl isRequired isInvalid={!!error}>
+        <InputGroup size="sm">
+          <Input
+            type={showToken ? 'text' : 'password'}
+            placeholder="github_pat_..."
+            value={tokenInput}
+            onChange={(e) => {
+              setTokenInput(e.target.value);
+              if (error) setError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleConnectToken();
+            }}
+            pr="4.2rem"
+          />
+          <InputRightElement width="4rem">
+            <Button h="1.5rem" size="xs" onClick={() => setShowToken((prev) => !prev)}>
+              {showToken ? 'Hide' : 'Show'}
+            </Button>
+          </InputRightElement>
+        </InputGroup>
+        {!error ? (
+          <FormHelperText fontSize={'xs'}>
+            Paste your Fine-Grained Personal Access Token.
+          </FormHelperText>
+        ) : (
+          <FormErrorMessage fontSize={'xs'}>{error}</FormErrorMessage>
+        )}
+      </FormControl>
+
       <Button
         colorScheme={'blackAlpha'}
         bg="blackAlpha.800"
-        w="95%"
+        w="100%"
         leftIcon={<BsGithub />}
         color="whiteAlpha.900"
         border={'1px solid'}
         borderColor={'gray.200'}
         _hover={{ bg: 'blackAlpha.700' }}
-        onClick={handleClicked}
+        onClick={handleConnectToken}
+        isLoading={loading}
+        isDisabled={loading || !tokenInput.trim()}
+        size="sm"
       >
-        Login with GitHub
+        Verify &amp; Connect Token
       </Button>
-      <small>You can revoke access at any time.</small>
+      <small>You can revoke this token on GitHub at any time.</small>
     </VStack>
   );
 };
@@ -122,26 +199,28 @@ const SelectRepositoryStep = ({ nextStep }: { nextStep: Function }) => {
   const navigate = useNavigate();
 
   const handleLinkRepo = async () => {
+    setError(null);
     if (!repositoryURL) return setError('Repository URL is required');
     if (!accessToken) return setError('Access token is required');
 
-    const repoName = repositoryURL.split('/').pop();
-    const username = repositoryURL.split('/').slice(-2)[0];
-    if (!repoName || !username) {
-      return setError('Invalid repository URL');
-    }
-
     setLoading(true);
     const github = new GithubHandler();
-    const isFound = await github.checkIfRepoExists(`${username}/${repoName}`);
+    const result = await github.verifyRepoAccess(repositoryURL);
     setLoading(false);
-    if (!isFound) {
-      return setError('Repository not found');
+
+    if (!result.ok || !result.repo || !result.owner) {
+      return setError(result.error || 'Repository not found');
     }
-    chrome.storage.sync.set({ github_leetsync_repo: repoName }, () => {
-      console.log('Repository Linked Successfully');
-      navigate(0);
-    });
+    chrome.storage.sync.set(
+      {
+        github_leetsync_owner: result.owner,
+        github_leetsync_repo: result.repo,
+      },
+      () => {
+        console.log('Repository Linked Successfully');
+        navigate(0);
+      },
+    );
   };
 
   useEffect(() => {
@@ -164,10 +243,11 @@ const SelectRepositoryStep = ({ nextStep }: { nextStep: Function }) => {
       <FormControl isRequired isInvalid={!!error}>
         <InputGroup size="sm">
           <Input
-            placeholder="Repository URL"
+            placeholder="https://github.com/user/repo or user/repo"
             value={repositoryURL}
             onChange={(e) => {
               setRepositoryURL(e.target.value);
+              if (error) setError(null);
             }}
           />
         </InputGroup>
